@@ -45,5 +45,5 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: QuickSwitch ${{ steps.ver.outputs.v }}
           body_path: RELEASE_NOTES.md
-          files: QuickSwitch_*.zip
+          files: QuickSwitch_${{ steps.ver.outputs.v }}.zip
           make_latest: true
