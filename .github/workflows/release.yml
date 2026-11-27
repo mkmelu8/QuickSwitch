@@ -1,0 +1,41 @@
+name: Build e Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installa dipendenze
+        run: pip install Pillow pyinstaller
+
+      - name: Compila
+        run: pyinstaller --clean --windowed --icon=icona.ico QuickSwitch.py
+
+      - name: Prepara pacchetto
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse database_volanti dist\QuickSwitch\database_volanti
+          New-Item -ItemType Directory -Force dist\QuickSwitch\preset_volanti | Out-Null
+          $ver = "${{ github.ref_name }}".TrimStart("v")
+          Compress-Archive -Path dist\QuickSwitch -DestinationPath "QuickSwitch_$ver.zip" -Force
+
+      - name: Pubblica release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: QuickSwitch ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: QuickSwitch_*.zip
+          make_latest: true
