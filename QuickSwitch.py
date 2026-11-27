@@ -5,6 +5,9 @@ import os
 import json
 import sys
 import math
+import webbrowser
+import subprocess
+import ctypes
 
 try:
     from PIL import Image, ImageTk, ImageDraw, ImageOps
@@ -34,6 +37,7 @@ else:
 CONFIG_FILE = os.path.join(BASE_DIR, "lmu_config.json")
 DB_IMG_DIR = os.path.join(BASE_DIR, "database_volanti")
 DEFAULT_IMG_NAME = os.path.join(DB_IMG_DIR, "Logo_QuickSwitch.png")
+COFFEE_IMG_NAME = os.path.join(DB_IMG_DIR, "image_bfc66e.png")
 
 def estrai_risorse_iniziali():
     internal_db = os.path.join(BUNDLE_DIR, "database_volanti")
@@ -45,6 +49,173 @@ def estrai_risorse_iniziali():
 
 if getattr(sys, 'frozen', False):
     estrai_risorse_iniziali()
+
+
+# --- RILEVAMENTO PERIFERICHE (API Windows winmm: nessuna libreria esterna, tutte le marche) ---
+class JOYCAPSW(ctypes.Structure):
+    _fields_ = [("wMid", ctypes.c_ushort), ("wPid", ctypes.c_ushort), ("szPname", ctypes.c_wchar * 32)] + \
+               [(n, ctypes.c_uint) for n in ("wXmin", "wXmax", "wYmin", "wYmax", "wZmin", "wZmax", "wNumButtons",
+                "wPeriodMin", "wPeriodMax", "wRmin", "wRmax", "wUmin", "wUmax", "wVmin", "wVmax", "wCaps",
+                "wMaxAxes", "wNumAxes", "wMaxButtons")] + \
+               [("szRegKey", ctypes.c_wchar * 32), ("szOEMVxD", ctypes.c_wchar * 260)]
+
+class JOYINFOEX(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint) for n in ("dwSize", "dwFlags", "dwXpos", "dwYpos", "dwZpos", "dwRpos", "dwUpos",
+                "dwVpos", "dwButtons", "dwButtonNumber", "dwPOV", "dwReserved1", "dwReserved2")]
+
+try:
+    _winmm = ctypes.WinDLL("winmm")
+    INPUT_OK = True
+except Exception:
+    _winmm = None
+    INPUT_OK = False
+
+_slot = {}            # indice -> {"id", "nome", "tasti"}
+_stato_scan = {"conta": 0}
+
+def _leggi_slot(i):
+    info = JOYINFOEX(); info.dwSize = ctypes.sizeof(JOYINFOEX); info.dwFlags = 0x80  # JOY_RETURNBUTTONS
+    if _winmm.joyGetPosEx(i, ctypes.byref(info)) != 0:
+        return None
+    return info.dwButtons
+
+def _info_slot(i):
+    caps = JOYCAPSW()
+    if _winmm.joyGetDevCapsW(i, ctypes.byref(caps), ctypes.sizeof(JOYCAPSW)) != 0:
+        return None
+    dev_id = f"VID_{caps.wMid:04X}&PID_{caps.wPid:04X}"
+    return dev_id, (caps.szPname.strip() or dev_id)
+
+def dispositivi_collegati():
+    """{id: nome} delle periferiche di gioco collegate."""
+    return {v["id"]: v["nome"] for v in _slot.values()}
+
+def leggi_eventi():
+    """Ritorna lista di eventi: ('add', id, nome) | ('remove', id) | ('tasto', id, nome, n)."""
+    out = []
+    if not INPUT_OK:
+        return out
+    _stato_scan["conta"] += 1
+    # ogni ~2 s ricerca periferiche nuove/scollegate su tutti i 16 slot
+    if _stato_scan["conta"] % 40 == 1:
+        for i in range(16):
+            tasti = _leggi_slot(i)
+            if tasti is not None and i not in _slot:
+                inf = _info_slot(i)
+                if inf:
+                    _slot[i] = {"id": inf[0], "nome": inf[1], "tasti": tasti}
+                    out.append(("add", inf[0], inf[1]))
+            elif tasti is None and i in _slot:
+                out.append(("remove", _slot.pop(i)["id"]))
+    # ogni 50 ms legge i tasti delle periferiche presenti
+    for i, d in list(_slot.items()):
+        tasti = _leggi_slot(i)
+        if tasti is None:
+            out.append(("remove", _slot.pop(i)["id"]))
+            continue
+        premuti = tasti & ~d["tasti"]
+        d["tasti"] = tasti
+        for n in range(32):
+            if premuti & (1 << n):
+                out.append(("tasto", d["id"], d["nome"], n + 1))
+    return out
+
+def lmu_in_esecuzione():
+    if os.name != 'nt':
+        return False
+    try:
+        out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                             creationflags=0x08000000).stdout.lower()
+        return "le mans ultimate" in out or "lmu.exe" in out
+    except Exception:
+        return False
+
+# --- ABBINAMENTI PRESET <-> VOLANTE (salvati in lmu_config.json) ---
+def _leggi_cfg():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def _scrivi_cfg(data):
+    with open(CONFIG_FILE, "w") as f:
+        json.dump(data, f, indent=2)
+
+def carica_abbinamenti():
+    return _leggi_cfg().get("abbinamenti", {})
+
+def salva_abbinamento(nome_json, dev_id, dev_nome, tasto=None):
+    data = _leggi_cfg()
+    abb = data.setdefault("abbinamenti", {})
+    if dev_id:
+        # la stessa combinazione periferica+tasto non può stare su due preset
+        for k in [k for k, v in abb.items() if v.get("id") == dev_id and v.get("tasto") == tasto and k != nome_json]:
+            del abb[k]
+        abb[nome_json] = {"id": dev_id, "nome": dev_nome, "tasto": tasto}
+    else:
+        abb.pop(nome_json, None)
+    _scrivi_cfg(data)
+
+def rinomina_abbinamento(vecchio, nuovo):
+    data = _leggi_cfg(); abb = data.get("abbinamenti", {})
+    if vecchio in abb:
+        abb[nuovo] = abb.pop(vecchio); _scrivi_cfg(data)
+
+def auto_attivo():
+    return _leggi_cfg().get("auto_switch", True)
+
+def imposta_auto(valore):
+    data = _leggi_cfg(); data["auto_switch"] = valore; _scrivi_cfg(data)
+
+# finestra di apprendimento: chi è aperta riceve gli eventi al posto del monitor
+apprendimento = {"attivo": False, "callback": None}
+
+def scegli_volante(parent, titolo="Abbina volante"):
+    """Premi un tasto della corona: ritorna (guid, nome, tasto) oppure (None, None, None)."""
+    if not INPUT_OK:
+        messagebox.showerror(titolo, "Rilevamento periferiche disponibile solo su Windows.", parent=parent)
+        return None, None, None
+    dialog = tk.Toplevel(parent); dialog.title(titolo); dialog.configure(bg=BG_CARD)
+    dialog.geometry("460x250"); dialog.resizable(False, False); dialog.transient(parent); dialog.grab_set()
+    scelta = {"v": (None, None, None)}
+    tk.Label(dialog, text="PREMI IL TASTO FIRMA SUL VOLANTE", font=("Impact", 16), bg=BG_CARD, fg=TEXT_WHITE).pack(pady=(25, 8))
+    tk.Label(dialog, text="Scegli un tasto che esiste solo su questa corona\n(es. un tasto che le altre non hanno; tra i tasti 1-32).",
+             bg=BG_CARD, fg=TEXT_GREY, font=("Segoe UI", 9), justify="center").pack()
+    lbl = tk.Label(dialog, text="In attesa...", bg=BG_CARD, fg=ACCENT_CYAN, font=("Segoe UI", 10, "bold"))
+    lbl.pack(pady=15)
+    frame = tk.Frame(dialog, bg=BG_CARD); frame.pack()
+    btn_ok = tk.Button(frame, text="CONFERMA", bg=ACCENT_CYAN, fg=TEXT_WHITE, relief="flat", width=12,
+                       font=("Segoe UI", 9, "bold"), state="disabled", command=dialog.destroy)
+    btn_ok.pack(side="left", padx=8)
+    tk.Button(frame, text="ANNULLA", bg="#555555", fg=TEXT_WHITE, relief="flat", width=12, font=("Segoe UI", 9, "bold"),
+              command=lambda: (scelta.update(v=(None, None, None)), dialog.destroy())).pack(side="left", padx=8)
+
+    def on_tasto(dev_id, nome, n):
+        scelta["v"] = (dev_id, nome, n)
+        lbl.config(text=f"{nome[:30]}  —  TASTO {n}", fg="#28A745")
+        btn_ok.config(state="normal")
+    apprendimento.update(attivo=True, callback=on_tasto)
+    dialog.update_idletasks()
+    x = parent.winfo_x() + parent.winfo_width() // 2 - 230
+    y = parent.winfo_y() + parent.winfo_height() // 2 - 125
+    dialog.geometry(f"+{x}+{y}")
+    dialog.wait_window(dialog)
+    apprendimento.update(attivo=False, callback=None)
+    return scelta["v"]
+
+def abbina_volante(nome_json):
+    dev_id, dev_nome, tasto = scegli_volante(app)
+    if dev_id:
+        salva_abbinamento(nome_json, dev_id, dev_nome, tasto)
+        lbl_stato.config(text=f"ABBINATO: TASTO {tasto}", fg=ACCENT_GOLD)
+        aggiorna_griglia()
+
+def rimuovi_abbinamento(nome_json):
+    salva_abbinamento(nome_json, None, None)
+    aggiorna_griglia()
 
 selected_preset_file = None  
 cards_frames = []
@@ -205,8 +376,8 @@ def importa_preset():
             
             try:
                 img = Image.open(percorso_immagine).convert("RGBA")
-                # Forza rapporto 16:9
-                img_16_9 = ImageOps.fit(img, (256, 144), method=Image.Resampling.LANCZOS)
+                # Forza rapporto 16:9 con dimensioni compatte
+                img_16_9 = ImageOps.fit(img, (192, 108), method=Image.Resampling.LANCZOS)
                 img_16_9.save(destinazione_preset_img, format="PNG")
                 
                 os.makedirs(DB_IMG_DIR, exist_ok=True)
@@ -217,12 +388,19 @@ def importa_preset():
         meta = load_meta(cartella_preset)
         meta[nome_preset] = "Preset Personalizzato"
         save_meta(cartella_preset, meta)
+
+        if dispositivi_collegati() and messagebox.askyesno("Abbina volante", "Vuoi abbinare questo preset alla corona montata?\nTi basterà premere il suo tasto firma per attivarlo.", parent=app):
+            dev_id, dev_nome, tasto = scegli_volante(app)
+            if dev_id:
+                salva_abbinamento(nome_preset, dev_id, dev_nome, tasto)
         
         aggiorna_griglia()
         lbl_stato.config(text=f"PRESET IMPORTATO!", fg=ACCENT_GOLD)
 
-def applica_preset():
+def applica_preset(nome_preset=None, automatico=False):
     global selected_preset_file
+    if nome_preset:
+        selected_preset_file = nome_preset
     cartella_radice = carica_config()
     if not cartella_radice:
         lbl_stato.config(text="ERRORE CARTELLA LMU", fg=ACCENT_RED)
@@ -241,7 +419,12 @@ def applica_preset():
             os.remove(destinazione)
         shutil.copyfile(origine, destinazione)
         salva_ultimo_caricato(selected_preset_file)
-        lbl_stato.config(text=f"SETUP VOLANTE ATTIVO IN LMU!", fg="#28A745")
+        testo = f"AUTO: {selected_preset_file.replace('.json','')[:18].upper()} ATTIVO" if automatico else "SETUP VOLANTE ATTIVO IN LMU!"
+        if lmu_in_esecuzione():
+            testo += " - RIAVVIA LMU"
+            lbl_stato.config(text=testo, fg=ACCENT_GOLD)
+        else:
+            lbl_stato.config(text=testo, fg="#28A745")
         aggiorna_griglia()
     except Exception as e:
         lbl_stato.config(text="ERRORE SOSTITUZIONE.", fg=ACCENT_RED)
@@ -259,8 +442,8 @@ def cambia_immagine_da_icona(nome_json):
         
         try:
             img = Image.open(file_immagine).convert("RGBA")
-            # Forza rapporto 16:9
-            img_16_9 = ImageOps.fit(img, (256, 144), method=Image.Resampling.LANCZOS)
+            # Forza rapporto 16:9 con dimensioni compatte
+            img_16_9 = ImageOps.fit(img, (192, 108), method=Image.Resampling.LANCZOS)
             img_16_9.save(destinazione_preset, format="PNG")
             
             os.makedirs(DB_IMG_DIR, exist_ok=True)
@@ -296,6 +479,9 @@ def rinomina_preset(nome_json):
         if nome_json in meta:
             meta[nuovo_nome] = meta.pop(nome_json)
             save_meta(cartella_preset, meta)
+        rinomina_abbinamento(nome_json, nuovo_nome)
+        if carica_ultimo_caricato() == nome_json:
+            salva_ultimo_caricato(nuovo_nome)
             
         aggiorna_griglia()
 
@@ -313,6 +499,7 @@ def elimina_preset(nome_json):
         if nome_json in meta:
             del meta[nome_json]
             save_meta(cartella_preset, meta)
+        salva_abbinamento(nome_json, None, None)
             
         global selected_preset_file
         if selected_preset_file == nome_json: selected_preset_file = None
@@ -326,7 +513,7 @@ def seleziona_card(nome_json, frame_selezionato):
     frame_selezionato.config(highlightbackground=ACCENT_CYAN)
     lbl_stato.config(text=f"PRONTO: {nome_json}", fg=ACCENT_CYAN)
 
-def genera_immagine_default(size=(256, 144)):
+def genera_immagine_default(size=(192, 108)):
     if os.path.exists(DEFAULT_IMG_NAME):
         try: 
             img = Image.open(DEFAULT_IMG_NAME).convert("RGBA")
@@ -334,7 +521,7 @@ def genera_immagine_default(size=(256, 144)):
         except Exception: pass
     img = Image.new('RGB', size, color='#333333')
     draw = ImageDraw.Draw(img)
-    draw.text((105, 65), "NO IMG", fill="#777777")
+    draw.text((70, 45), "NO IMG", fill="#777777")
     return img
 
 def cambia_pagina(delta):
@@ -348,6 +535,8 @@ def aggiorna_griglia():
     cards_frames.clear()
     
     ultimo_caricato = carica_ultimo_caricato()
+    abbinamenti = carica_abbinamenti()
+    collegati = dispositivi_collegati()
     
     # Svuota i contenitori centrali
     for widget in grid_container.winfo_children(): widget.destroy()
@@ -373,7 +562,7 @@ def aggiorna_griglia():
         col = i % colonne
         
         card = tk.Frame(grid_container, bg=BG_CARD, highlightbackground=BG_CARD, highlightthickness=3, padx=5, pady=5)
-        card.grid(row=riga, column=col, padx=15, pady=15)
+        card.grid(row=riga, column=col, padx=10, pady=10) # Padding ridotto per ospitare 2 righe
         cards_frames.append(card)
         
         frame_header = tk.Frame(card, bg=BG_CARD)
@@ -382,6 +571,9 @@ def aggiorna_griglia():
         menu_opzioni = tk.Menu(card, tearoff=0, bg="#404040", fg="white", font=("Segoe UI", 9))
         menu_opzioni.add_command(label="🖼️ Cambia Foto", command=lambda n=nome_json: cambia_immagine_da_icona(n))
         menu_opzioni.add_command(label="✏️ Rinomina", command=lambda n=nome_json: rinomina_preset(n))
+        menu_opzioni.add_command(label="🎮 Abbina volante / tasto firma", command=lambda n=nome_json: abbina_volante(n))
+        if nome_json in abbinamenti:
+            menu_opzioni.add_command(label="❌ Rimuovi abbinamento", command=lambda n=nome_json: rimuovi_abbinamento(n))
         menu_opzioni.add_separator()
         menu_opzioni.add_command(label="🗑️ Elimina", command=lambda n=nome_json: elimina_preset(n))
         
@@ -403,7 +595,7 @@ def aggiorna_griglia():
         else:
             img = genera_immagine_default()
             
-        img.thumbnail((256, 144), Image.Resampling.LANCZOS)
+        img.thumbnail((192, 108), Image.Resampling.LANCZOS)
         photo = ImageTk.PhotoImage(img)
         lbl_img = tk.Label(card, image=photo, bg=BG_CARD, cursor="hand2")
         lbl_img.image = photo 
@@ -413,7 +605,17 @@ def aggiorna_griglia():
         frame_testi.pack(fill="x")
         
         lbl_titolo = tk.Label(frame_testi, text=nome_base[:18].upper(), font=("Impact", 14), bg=BG_CARD, fg=TEXT_WHITE, cursor="hand2")
-        lbl_titolo.pack(anchor="center", padx=5, pady=(0, 5))
+        lbl_titolo.pack(anchor="center", padx=5, pady=(0, 2))
+
+        if nome_json in abbinamenti:
+            ab = abbinamenti[nome_json]
+            presente = ab.get("id") in collegati
+            testo_vol = ("● " if presente else "○ ") + ab.get("nome", "")[:20] + (f" · tasto {ab['tasto']}" if ab.get("tasto") else "")
+            tk.Label(frame_testi, text=testo_vol, font=("Segoe UI", 8), bg=BG_CARD,
+                     fg="#28A745" if presente else TEXT_GREY).pack(anchor="center", pady=(0, 4))
+        else:
+            tk.Label(frame_testi, text="nessun volante abbinato", font=("Segoe UI", 8), bg=BG_CARD,
+                     fg="#555B66").pack(anchor="center", pady=(0, 4))
 
         colore_accento = "#28A745" if nome_json == ultimo_caricato else ACCENT_RED
         accent = tk.Frame(card, bg=colore_accento, height=4)
@@ -429,7 +631,10 @@ def aggiorna_griglia():
         tk.Label(pagination_frame, text=f"Pagina {current_page+1} di {total_pages}", bg=BG_MAIN, fg=TEXT_GREY).pack(side="left", padx=10)
         tk.Button(pagination_frame, text="SUCC ▶", bg=BG_CARD, fg=TEXT_WHITE, command=lambda: cambia_pagina(1), state="normal" if current_page < total_pages - 1 else "disabled", relief="flat").pack(side="left", padx=10)
 
-# --- GESTIONE FINESTRE MENU SISTEMA ---
+# --- FUNZIONI APERTURA LINK E MENU SISTEMA ---
+def apri_donazione():
+    webbrowser.open("https://www.paypal.com/paypalme/malatidisimracing")
+
 def mostra_guida():
     guida_path = os.path.join(BASE_DIR, "guidauso.txt")
     if not os.path.exists(guida_path):
@@ -469,7 +674,7 @@ def mostra_guida():
         messagebox.showerror("Errore", f"Impossibile aprire il file guidauso.txt:\n{e}", parent=app)
 
 def mostra_info():
-    messagebox.showinfo("Info", "Quick Switch v0.1.6\nSviluppato per Le Mans Ultimate.", parent=app)
+    messagebox.showinfo("Info", "Quick Switch v0.3.0\nSviluppato per Le Mans Ultimate.", parent=app)
 
 
 # --- APP SETUP ---
@@ -517,9 +722,33 @@ right_frame.pack(side="right", fill="y")
 lbl_stato = tk.Label(right_frame, text="SISTEMA PRONTO", font=("Segoe UI", 9, "bold"), bg=BG_HEADER, fg=ACCENT_CYAN)
 lbl_stato.pack(side="left", padx=(0, 20))
 
-# Pulsante inibito ("AGGIUNGI PRESET") eliminato
-# Pulsante rimanente modificato in "ADD PRESET"
+def toggle_auto():
+    nuovo = not auto_attivo()
+    imposta_auto(nuovo)
+    btn_auto.config(text="AUTO\nON" if nuovo else "AUTO\nOFF", bg="#28A745" if nuovo else BG_MAIN)
+    
+btn_auto = tk.Button(right_frame, text="AUTO\nON" if auto_attivo() else "AUTO\nOFF", font=("Segoe UI", 8, "bold"),
+                     bg="#28A745" if auto_attivo() else BG_MAIN, fg=TEXT_WHITE, relief="ridge", borderwidth=1,
+                     width=8, height=2, command=toggle_auto)
+btn_auto.pack(side="left", padx=5)
+
 tk.Button(right_frame, text="ADD\nPRESET", font=("Segoe UI", 8, "bold"), bg=BG_MAIN, fg=TEXT_WHITE, relief="ridge", borderwidth=1, width=12, height=2, command=importa_preset).pack(side="left", padx=5)
+
+# Bottone Donazione con immagine personalizzata
+try:
+    if os.path.exists(COFFEE_IMG_NAME):
+        coffee_img_raw = Image.open(COFFEE_IMG_NAME).convert("RGBA")
+        coffee_img_raw.thumbnail((32, 32), Image.Resampling.LANCZOS)
+        coffee_photo = ImageTk.PhotoImage(coffee_img_raw)
+        btn_donazione = tk.Label(right_frame, image=coffee_photo, bg=BG_HEADER, cursor="hand2")
+        btn_donazione.image = coffee_photo
+    else:
+        btn_donazione = tk.Label(right_frame, text="🥤", font=("Segoe UI", 18), bg=BG_HEADER, fg=ACCENT_GOLD, cursor="hand2")
+except Exception:
+    btn_donazione = tk.Label(right_frame, text="🥤", font=("Segoe UI", 18), bg=BG_HEADER, fg=ACCENT_GOLD, cursor="hand2")
+
+btn_donazione.pack(side="left", padx=10)
+btn_donazione.bind("<Button-1>", lambda e: apri_donazione())
 
 menu_sistema = tk.Menu(right_frame, tearoff=0, bg="#404040", fg="white", font=("Segoe UI", 9))
 menu_sistema.add_command(label="⚙️ Imposta cartella LMU", command=imposta_cartella)
@@ -530,9 +759,15 @@ btn_sistema = tk.Label(right_frame, text="⋮", font=("Arial", 22, "bold"), bg=B
 btn_sistema.pack(side="left", padx=(10, 0))
 btn_sistema.bind("<Button-1>", lambda e: menu_sistema.post(e.x_root, e.y_root))
 
+# --- AREA COMANDI (FOOTER BLOCCATO) ---
+frame_bottom = tk.Frame(app, bg=BG_MAIN)
+frame_bottom.pack(side="bottom", fill="x", padx=20, pady=15)
+
+tk.Button(frame_bottom, text="SWITCH", font=("Impact", 16), bg=ACCENT_RED, fg=TEXT_WHITE, activebackground="#A3001C", activeforeground="white", relief="flat", command=applica_preset, width=20, pady=8).pack(pady=10)
+
 # --- AREA CENTRALE CON IMPAGINAZIONE ---
 center_area = tk.Frame(app, bg=BG_MAIN)
-center_area.pack(fill="both", expand=True, padx=20, pady=5)
+center_area.pack(side="top", fill="both", expand=True, padx=20, pady=5)
 
 grid_container = tk.Frame(center_area, bg=BG_MAIN)
 grid_container.pack(expand=True)  
@@ -540,10 +775,57 @@ grid_container.pack(expand=True)
 pagination_frame = tk.Frame(center_area, bg=BG_MAIN)
 pagination_frame.pack(side="bottom", pady=5)
 
-frame_bottom = tk.Frame(app, bg=BG_MAIN)
-frame_bottom.pack(fill="x", padx=20, pady=15)
+# --- MONITOR: eventi periferiche ogni 50 ms ---
+stato_monitor = {"ultimi": None, "lmu": False, "conta": 0}
 
-tk.Button(frame_bottom, text="SWITCH", font=("Impact", 16), bg=ACCENT_RED, fg=TEXT_WHITE, activebackground="#A3001C", activeforeground="white", relief="flat", command=applica_preset, width=20, pady=8).pack(pady=10)
+def _preset_esiste(n):
+    return os.path.exists(os.path.join(carica_config(), "UserData", "player", "preset_volanti", n))
+
+def gestisci_evento(ev):
+    abb = carica_abbinamenti()
+    if ev[0] == "add":
+        dev = ev[1]
+        legati = [n for n, v in abb.items() if v.get("id") == dev and _preset_esiste(n)]
+        if len(legati) == 1:
+            if legati[0] != carica_ultimo_caricato():
+                applica_preset(legati[0], automatico=True)
+            else:
+                aggiorna_griglia()
+        elif len(legati) > 1:
+            lbl_stato.config(text="VOLANTE RILEVATO: PREMI IL TASTO FIRMA", fg=ACCENT_GOLD)
+            aggiorna_griglia()
+        else:
+            aggiorna_griglia()
+    elif ev[0] == "remove":
+        aggiorna_griglia()
+    elif ev[0] == "tasto":
+        _, dev, _, n = ev
+        match = [k for k, v in abb.items() if v.get("id") == dev and v.get("tasto") == n and _preset_esiste(k)]
+        if match and match[0] != carica_ultimo_caricato():
+            applica_preset(match[0], automatico=True)
+
+def monitor_volanti():
+    try:
+        # ogni ~2 s controlla se LMU è aperto: col gioco aperto i tasti firma sono ignorati
+        stato_monitor["conta"] += 1
+        if stato_monitor["conta"] % 40 == 1:
+            stato_monitor["lmu"] = lmu_in_esecuzione()
+        for ev in leggi_eventi():
+            if apprendimento["attivo"]:
+                if ev[0] == "tasto" and apprendimento["callback"]:
+                    apprendimento["callback"](ev[1], ev[2], ev[3])
+                continue
+            if not auto_attivo() or not carica_config():
+                if ev[0] in ("add", "remove"):
+                    aggiorna_griglia()
+                continue
+            if ev[0] == "tasto" and stato_monitor["lmu"]:
+                continue
+            gestisci_evento(ev)
+    except Exception:
+        pass
+    app.after(50, monitor_volanti)
 
 aggiorna_griglia()
+app.after(500, monitor_volanti)
 app.mainloop()
